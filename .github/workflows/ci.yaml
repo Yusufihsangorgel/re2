@@ -38,3 +38,235 @@ jobs:
       - run: dart pub downgrade
       - run: dart analyze --fatal-infos
       - run: dart test
+
+  # Scores the archive that pub.dev would receive, with the newest stable Flutter
+  # and the newest pana, and fails unless every pub point is granted.
+  pub-points:
+    name: pub points
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      # pub.dev gives pana a Flutter SDK for every package, plain Dart ones too.
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      # pana checks the screenshots in pubspec.yaml with these tools.
+      - name: Install the WebP tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends webp
+          for tool in cwebp dwebp gif2webp webpinfo webpmux; do
+            command -v "$tool"
+          done
+      # pana installs the newest dartdoc, which can be newer than the one pub.dev uses.
+      - name: Install the latest pana
+        run: dart pub global activate pana
+      # Only the archive reaches pub.dev, so a .pubignore mistake shows up here.
+      - name: Build the publish archive
+        run: |
+          flutter pub publish --to-archive="$RUNNER_TEMP/package.tar.gz"
+          mkdir "$RUNNER_TEMP/package"
+          tar -xzf "$RUNNER_TEMP/package.tar.gz" -C "$RUNNER_TEMP/package"
+      - name: Run pana on the archive
+        env:
+          # The pub.dev analysis image sets this too.
+          PANA_OPT_OUT_DARTDOC_SANITIZE_HTML: 'true'
+        run: |
+          status=0
+          dart pub global run pana --json --dartdoc-timeout 1200 \
+            --flutter-sdk "$FLUTTER_ROOT" \
+            --dart-sdk "$FLUTTER_ROOT/bin/cache/dart-sdk" \
+            "$RUNNER_TEMP/package" \
+            >"$RUNNER_TEMP/pana.out" 2>"$RUNNER_TEMP/pana.log" || status=$?
+          cat "$RUNNER_TEMP/pana.log"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::pana stopped before it wrote a score. If the log shows a network error, run the job again."
+          fi
+          exit "$status"
+      - name: Summarize the report
+        id: report
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          temp = os.environ["RUNNER_TEMP"]
+
+
+          def fail(message):
+              print("::error::" + message)
+              sys.exit(1)
+
+
+          def read(name):
+              path = os.path.join(temp, name)
+              with open(path, encoding="utf-8", errors="replace") as handle:
+                  return handle.read()
+
+
+          def lost_parts(section):
+              """The heading and text of every part that lost points."""
+              summary = section.get("summary") or ""
+              for part in re.split(r"(?m)^(?=### \[)", summary):
+                  head = re.match(r"### \[.\] (\d+)/(\d+) points: (.*)", part)
+                  if head and head.group(1) != head.group(2):
+                      yield head, part[head.end():]
+
+
+          def missing(section):
+              """One line for every part of a section that lost points."""
+              entries = []
+              for head, body in lost_parts(section):
+                  # Issue titles, "* " issues and one line reasons in *stars*,
+                  # in report order. Code excerpts are left out of this search.
+                  prose = re.sub(r"(?ms)^```.*?^```", "", body)
+                  details = [
+                      " ".join((title or bullet[2:] or reason).split())
+                      for title, bullet, reason in re.findall(
+                          r"(?m)<summary>((?s:.*?))</summary>"
+                          r"|^(\* [^\n]*)$|^\*([^*\s][^\n]*)\*$", prose)
+                  ]
+                  details = [d for d in details if d != "Transitive dependencies"]
+                  if not details:
+                      details = [
+                          line.strip()
+                          for line in body.splitlines()
+                          if line.strip()
+                          and not line.lstrip().startswith(("<", "```", "|"))
+                      ]
+                  entry = "%s %s/%s: %s" % (
+                      section["id"], head.group(1), head.group(2),
+                      head.group(3).strip())
+                  if details:
+                      entry += " | " + " | ".join(details[:5])
+                  entries.append(entry[:900])
+              if not entries:
+                  entries.append("%s %s/%s: %s" % (
+                      section["id"], section.get("grantedPoints"),
+                      section.get("maxPoints"), section.get("title")))
+              return entries
+
+
+          text = read("pana.out")
+          try:
+              data = json.loads(text[text.index("{"):text.rindex("}") + 1])
+          except ValueError:
+              fail("pana printed no JSON report")
+          if data.get("errorMessage"):
+              fail("pana reported an error, so the score is not reliable: "
+                   + " ".join(data["errorMessage"].split())[:1000])
+          log = read("pana.log")
+          for marker in ("`dartdoc` timed out", "Could not run dartdoc"):
+              if marker in log:
+                  fail("dartdoc did not finish, so the score is incomplete. "
+                       "Run the job again.")
+
+          sections = (data.get("report") or {}).get("sections") or []
+          largest = {s.get("id"): s.get("maxPoints") for s in sections}
+          wanted = {"convention", "documentation", "platform", "analysis",
+                    "dependency"}
+          if wanted - set(largest) or largest["documentation"] != 20:
+              fail("the pana report is incomplete")
+
+          scores = data.get("scores") or {}
+          granted = scores.get("grantedPoints")
+          maximum = scores.get("maxPoints")
+          if not isinstance(granted, int) or not isinstance(maximum, int):
+              fail("the pana report holds no score")
+          runtime = data.get("runtimeInfo") or {}
+          pana = runtime.get("panaVersion")
+          flutter = (runtime.get("flutterVersions") or {}).get("frameworkVersion")
+          version = data.get("packageVersion")
+          if not pana or not flutter or not version:
+              fail("the pana report does not name its versions")
+
+          # A network error in the dependency checks costs points and leaves
+          # errorMessage empty, so the report text is the only sign of it.
+          network = re.compile(
+              r"(?i)socket error|SocketException|failed host lookup|TLS error"
+              r"|HandshakeException|ClientException|TimeoutException"
+              r"|trying to find package|exceeded timeout of|timed out"
+              r"|connection (?:closed|reset|refused|terminated)")
+          # Analyzer findings quote code names such as ClientException, so they
+          # are not searched. pana writes "failed" twice in their first line.
+          findings = r"downgrade analysis failed (failed )?with \d+ error"
+          for section in sections:
+              # An unreachable URL or repository alone costs no points elsewhere.
+              if section.get("id") != "dependency":
+                  continue
+              for head, body in lost_parts(section):
+                  hit = network.search(body)
+                  if hit and not re.search(findings, body):
+                      fail("a network error or a timeout lowered the score, so it "
+                           "is not reliable. Run the job again. (%s)"
+                           % hit.group(0))
+
+          gaps = []
+          for section in sections:
+              if section.get("grantedPoints") != section.get("maxPoints"):
+                  gaps.extend(missing(section))
+          if granted != maximum:
+              for problem in data.get("urlProblems") or []:
+                  gaps.append("url: %s: %s" % (
+                      problem.get("url"), problem.get("problem")))
+
+          sha = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], universal_newlines=True).strip()
+          result = {
+              "sha": sha,
+              "version": version,
+              "granted": granted,
+              "max": maximum,
+              "pana": pana,
+              "flutter": flutter,
+              "missing": gaps,
+          }
+          target = os.path.join(temp, "pana-%s.json" % sha)
+          with open(target, "w", encoding="utf-8") as handle:
+              json.dump(result, handle, indent=2)
+              handle.write("\n")
+
+          lines = [
+              "## pub points: %d/%d" % (granted, maximum),
+              "",
+              "Version %s, pana %s, Flutter %s, commit %s" % (
+                  version, pana, flutter, sha),
+              "",
+              "| section | points |",
+              "| --- | --- |",
+          ]
+          for section in sections:
+              lines.append("| %s | %s/%s |" % (
+                  section.get("title"), section.get("grantedPoints"),
+                  section.get("maxPoints")))
+          if gaps:
+              lines += ["", "Missing:", "", "~~~text"] + gaps + ["~~~"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a",
+                    encoding="utf-8") as handle:
+              handle.write("\n".join(lines) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write("sha=%s\n" % sha)
+          print("pub points %d/%d" % (granted, maximum))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pana-${{ steps.report.outputs.sha }}
+          path: ${{ runner.temp }}/pana-${{ steps.report.outputs.sha }}.json
+          if-no-files-found: error
+          # A second attempt of the same run replaces the file of the first.
+          overwrite: true
+      - name: Require every pub point
+        env:
+          REPORT: ${{ runner.temp }}/pana-${{ steps.report.outputs.sha }}.json
+        run: |
+          if jq -e '.granted == .max' "$REPORT" >/dev/null; then
+            exit 0
+          fi
+          jq -r '"::error::pub points \(.granted)/\(.max)", .missing[]' "$REPORT"
+          exit 1
