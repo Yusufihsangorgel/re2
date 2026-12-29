@@ -19,6 +19,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Test the device runner offline
+        if: runner.os == 'Linux'
+        run: sh tool/ci/test_run_device_test.sh
       - uses: dart-lang/setup-dart@v1
       - run: dart pub get
       - run: dart format --output=none --set-exit-if-changed lib test bench example hook tool

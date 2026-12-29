@@ -1,3 +1,9 @@
+## Unreleased
+
+- Before retrying a test on an Android emulator, verify that it has finished
+  booting. If boot cannot be verified, stop and preserve the failed attempt's
+  exit code.
+
 ## 1.1.8
 
 - The README comparison with `RegExp` is now a decision table. It says when each

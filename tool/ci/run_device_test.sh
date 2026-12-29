@@ -30,7 +30,9 @@
 # return counts as an attempt that started no test, and the test is not run.
 # Flutter still builds and installs its own APK after this one, and that
 # install keeps no limit but the 12 minute load timeout.
-# Before a retry the adb server is restarted and the app is uninstalled.
+# Before a retry the adb server is restarted and the device must finish
+# booting. Uninstalling the app is best effort. If the device is not ready,
+# the script stops with the last attempt's status.
 # After two of these installs in a row did not return the device is also
 # rebooted. A failed attempt prints the boot state, the installed packages,
 # the install processes, the free space and the package manager log. Without
@@ -166,7 +168,12 @@ android_diagnostics() {
 android_wait_for_boot() {
   bounded "$adb_limit" adb -s "$device" wait-for-device || return 1
   boot_deadline=$(($(date +%s) + boot_limit))
-  until [ "$(device_adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; do
+  while :; do
+    if boot_state=$(device_adb shell getprop sys.boot_completed) &&
+        boot_state=$(printf '%s' "$boot_state" | tr -d '\r') &&
+        [ "$boot_state" = 1 ]; then
+      return 0
+    fi
     [ "$(date +%s)" -lt "$boot_deadline" ] || return 1
     sleep 5
   done
@@ -183,9 +190,12 @@ android_reset() {
     # The device stays attached for a moment after the reboot command.
     sleep 10
   fi
-  android_wait_for_boot || echo "$device did not finish booting"
+  if ! android_wait_for_boot; then
+    echo "$device did not finish booting"
+    return 1
+  fi
   echo "Uninstalling $android_app"
-  device_adb uninstall "$android_app"
+  device_adb uninstall "$android_app" || :
 }
 
 # Installs the APK once with a time limit. Sets the reason if it failed.
@@ -220,7 +230,7 @@ while :; do
   echo "Attempt $attempt of $max_attempts on $device"
   log=$logs/attempt-$attempt.log
   if [ -n "$android_app" ] && [ "$attempt" -gt 1 ]; then
-    android_reset
+    android_reset || exit "$status"
   fi
   if [ -n "$android_app" ] && ! android_install; then
     echo "$reason"
